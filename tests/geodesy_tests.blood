@@ -1,0 +1,273 @@
+/// Contract, fixture, and property tests for the geodesy library.
+namespace geodesy
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps * std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+}
+
+test "fixtures: continuous and floored tile coordinates match Python reference" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/web_mercator.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let cases = root.field("tile_cases")?
+        let more: bool = true
+        let seen: u64 = 0
+        while more {
+            let nxt = cases.next_elem()?
+            if nxt is .Some(elem) {
+                let lat = elem.field("lat")?.as_f64()?
+                let lon = elem.field("lon")?.as_f64()?
+                let z = elem.field("z")?.as_u64()?.to_u32()
+                let fx = elem.field("fx")?.as_f64()?
+                let fy = elem.field("fy")?.as_f64()?
+                let tz = elem.field("tz")?.as_u64()?.to_u32()
+                let tx = elem.field("tx")?.as_u64()?.to_u32()
+                let ty = elem.field("ty")?.as_u64()?.to_u32()
+                assert approx(lon_to_tile_x(lon, z), fx, 1.0e-11)
+                assert approx(lat_to_tile_y(lat, z), fy, 1.0e-11)
+                let got = tile_of(lat, lon, z)
+                assert got.z == tz && got.x == tx && got.y == ty
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 14
+    }
+}
+
+test "fixtures: tile bounds and centers match Python reference" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/web_mercator.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let cases = root.field("bounds_cases")?
+        let more: bool = true
+        let seen: u64 = 0
+        while more {
+            let nxt = cases.next_elem()?
+            if nxt is .Some(elem) {
+                let z = elem.field("z")?.as_u64()?.to_u32()
+                let x = elem.field("x")?.as_u64()?.to_u32()
+                let y = elem.field("y")?.as_u64()?.to_u32()
+                let coord = TileCoord.new(z, x, y)
+                let box = tile_bounds(coord)
+                assert approx(box.min_lat, elem.field("min_lat")?.as_f64()?, 1.0e-11)
+                assert approx(box.min_lon, elem.field("min_lon")?.as_f64()?, 1.0e-11)
+                assert approx(box.max_lat, elem.field("max_lat")?.as_f64()?, 1.0e-11)
+                assert approx(box.max_lon, elem.field("max_lon")?.as_f64()?, 1.0e-11)
+                let mid = tile_center(coord)
+                assert approx(mid.lat_deg, elem.field("center_lat")?.as_f64()?, 1.0e-11)
+                assert approx(mid.lon_deg, elem.field("center_lon")?.as_f64()?, 1.0e-11)
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 7
+    }
+}
+
+test "fixtures: radius boxes match Python reference" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/web_mercator.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let cases = root.field("radius_cases")?
+        let more: bool = true
+        let seen: u64 = 0
+        while more {
+            let nxt = cases.next_elem()?
+            if nxt is .Some(elem) {
+                let lat = elem.field("lat")?.as_f64()?
+                let lon = elem.field("lon")?.as_f64()?
+                let r = elem.field("radius_m")?.as_f64()?
+                let box = bbox_of_radius(lat, lon, r)
+                assert approx(box.min_lat, elem.field("min_lat")?.as_f64()?, 1.0e-11)
+                assert approx(box.min_lon, elem.field("min_lon")?.as_f64()?, 1.0e-11)
+                assert approx(box.max_lat, elem.field("max_lat")?.as_f64()?, 1.0e-11)
+                assert approx(box.max_lon, elem.field("max_lon")?.as_f64()?, 1.0e-11)
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 10
+    }
+}
+
+test "fixtures: metres per degree match Python reference" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/web_mercator.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let cases = root.field("scale_cases")?
+        let more: bool = true
+        let seen: u64 = 0
+        while more {
+            let nxt = cases.next_elem()?
+            if nxt is .Some(elem) {
+                let lat = elem.field("lat")?.as_f64()?
+                let mlat = elem.field("m_per_deg_lat")?.as_f64()?
+                let mlon = elem.field("m_per_deg_lon")?.as_f64()?
+                assert approx(metres_per_deg_lat(lat), mlat, 1.0e-11)
+                assert approx(metres_per_deg_lon(lat), mlon, 1.0e-11)
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 7
+    }
+}
+
+test "types: constructors preserve their fields" {
+    let p = LatLon.new(41.88, -87.63)
+    let b = BBox.new(41.0, -88.0, 42.0, -87.0)
+    let t = TileCoord.new(15, 8407, 12178)
+    assert p.lat_deg == 41.88 && p.lon_deg == -87.63
+    assert b.min_lat == 41.0 && b.min_lon == -88.0 && b.max_lat == 42.0 && b.max_lon == -87.0
+    assert t.z == 15 && t.x == 8407 && t.y == 12178
+}
+
+test "longitude wraps into [-180, 180) with a single seam at -180" {
+    assert lon_to_tile_x(180.0, 0) == 0.0 && lon_to_tile_x(-180.0, 0) == 0.0
+    assert lon_to_tile_x(540.0, 0) == 0.0 && lon_to_tile_x(-540.0, 0) == 0.0
+    assert approx(lon_to_tile_x(181.0, 4), lon_to_tile_x(-179.0, 4), 0.0)
+    assert approx(lon_to_tile_x(-181.0, 4), lon_to_tile_x(179.0, 4), 0.0)
+    assert lon_to_tile_x(179.0, 4) > lon_to_tile_x(180.0, 4)
+    assert lon_to_tile_x(0.0, 0) == 0.5
+}
+
+test "latitude and zoom clamp at the documented limits" {
+    assert lat_to_tile_y(89.9, 4) == lat_to_tile_y(MERCATOR_MAX_LAT, 4)
+    assert lat_to_tile_y(-89.9, 4) == lat_to_tile_y(-MERCATOR_MAX_LAT, 4)
+    assert lat_to_tile_y(MERCATOR_MAX_LAT, 4) == 0.0
+    assert lat_to_tile_y(-MERCATOR_MAX_LAT, 4) == 16.0
+    assert lat_to_tile_y(0.0, 4) == 8.0
+    assert lon_to_tile_x(-87.63, 31) == lon_to_tile_x(-87.63, MAX_ZOOM)
+    assert lat_to_tile_y(41.88, 31) == lat_to_tile_y(41.88, MAX_ZOOM)
+    let t = tile_of(41.88, -87.63, 31)
+    assert t.z == 30
+    let world = tile_bounds(TileCoord.new(0, 0, 0))
+    assert approx(world.min_lat, -85.0511287798066, 1.0e-12)
+    assert approx(world.max_lat, 85.0511287798066, 1.0e-12)
+    assert world.min_lon == -180.0 && world.max_lon == 180.0
+}
+
+test "tile bounds clamp out-of-range coordinates and stay ordered" {
+    let outside = tile_bounds(TileCoord.new(0, 9, 9))
+    let base = tile_bounds(TileCoord.new(0, 0, 0))
+    assert outside.min_lat == base.min_lat && outside.max_lat == base.max_lat
+    assert outside.min_lon == base.min_lon && outside.max_lon == base.max_lon
+    let odd = tile_bounds(TileCoord.new(99, 9_999_999, 9_999_999))
+    assert odd.min_lat < odd.max_lat && odd.min_lon < odd.max_lon
+}
+
+test "degenerate inputs are defined and total" {
+    let zero = bbox_of_radius(41.88, -87.63, 0.0)
+    let negative = bbox_of_radius(41.88, -87.63, -250.0)
+    assert zero.min_lat == 41.88 && zero.max_lat == 41.88
+    assert zero.min_lon == -87.63 && zero.max_lon == -87.63
+    assert negative.min_lat == zero.min_lat && negative.max_lon == zero.max_lon
+    let pole = bbox_of_radius(90.0, 0.0, 1000.0)
+    assert pole.min_lat < pole.max_lat && pole.max_lat <= 90.0
+    assert approx(metres_per_deg_lon(90.0), 111320.0 * 0.15, 1.0e-12)
+    assert approx(metres_per_deg_lon(89.0), metres_per_deg_lon(90.0), 1.0e-12)
+    assert std.f64.is_nan(metres_per_deg_lat(std.f64.NAN))
+    assert std.f64.is_nan(metres_per_deg_lon(std.f64.NAN))
+    let nan_tile = tile_of(std.f64.NAN, 0.0, 5)
+    assert nan_tile.x == 16 && nan_tile.y == 0
+}
+
+test "equator and 60N radius boxes have the expected shape" {
+    let eq = bbox_of_radius(0.0, 0.0, 500.0)
+    let half_lat = 500.0 / 111320.0
+    assert approx(eq.max_lat - eq.min_lat, 2.0 * half_lat, 1.0e-12)
+    assert approx(eq.max_lon - eq.min_lon, 2.0 * half_lat, 1.0e-12)
+    assert approx(eq.max_lat, -eq.min_lat, 1.0e-12)
+    let north = bbox_of_radius(60.0, 0.0, 500.0)
+    let height_m = (north.max_lat - north.min_lat) * metres_per_deg_lat(60.0)
+    let width_m = (north.max_lon - north.min_lon) * metres_per_deg_lon(60.0)
+    assert approx(height_m, 1000.0, 1.0e-9)
+    assert approx(width_m, 1000.0, 1.0e-9)
+    assert approx(north.max_lon - north.min_lon, 2.0 * (north.max_lat - north.min_lat), 1.0e-12)
+    assert approx(metres_per_deg_lon(60.0), 55660.0, 1.0e-12)
+}
+
+test "property: tile_of floors the continuous coordinates" (seed: u64, mut random: std.Tape) {
+    let z = random.pick(23).to_u32()
+    let lat = random.pick(170_001).to_f64() / 1000.0 - 85.0
+    let lon = random.pick(360_000).to_f64() / 1000.0 - 180.0
+    let t = tile_of(lat, lon, z)
+    let n = std.f64.exp2(z.to_f64())
+    let fx = lon_to_tile_x(lon, z)
+    let fy = lat_to_tile_y(lat, z)
+    assert t.z == z
+    assert t.x.to_f64() < n && t.y.to_f64() < n
+    assert fx >= 0.0 && fx < n && fy >= 0.0 && fy < n
+    assert t.x.to_f64() <= fx && fx < t.x.to_f64() + 1.0
+    assert t.y.to_f64() <= fy && fy < t.y.to_f64() + 1.0
+}
+
+test "property: x increases with longitude and y increases southward" (seed: u64, mut random: std.Tape) {
+    let z = random.pick(23).to_u32()
+    let a = random.pick(360_000).to_f64() / 1000.0 - 180.0
+    let b = random.pick(360_000).to_f64() / 1000.0 - 180.0
+    let lon_lo = if a <= b { a } else { b }
+    let lon_hi = if a <= b { b } else { a }
+    assert lon_to_tile_x(lon_lo, z) <= lon_to_tile_x(lon_hi, z)
+    let lat_a = random.pick(170_000).to_f64() / 1000.0 - 85.0
+    let lat_b = random.pick(170_000).to_f64() / 1000.0 - 85.0
+    let n = std.f64.exp2(z.to_f64())
+    let xa = lon_to_tile_x(a, z)
+    assert xa >= 0.0 && xa < n
+    if lat_a <= lat_b {
+        assert lat_to_tile_y(lat_a, z) >= lat_to_tile_y(lat_b, z)
+    } else {
+        assert lat_to_tile_y(lat_b, z) >= lat_to_tile_y(lat_a, z)
+    }
+}
+
+test "property: tile bounds enclose center and round-trip the tile" (seed: u64, mut random: std.Tape) {
+    let z = random.pick(23).to_u32()
+    let n: u64 = 1u64 << z
+    let coord = TileCoord.new(z, random.pick(n).to_u32(), random.pick(n).to_u32())
+    let box = tile_bounds(coord)
+    assert box.min_lat < box.max_lat && box.min_lon < box.max_lon
+    let mid = tile_center(coord)
+    assert mid.lat_deg > box.min_lat && mid.lat_deg < box.max_lat
+    assert mid.lon_deg > box.min_lon && mid.lon_deg < box.max_lon
+    let back = tile_of(mid.lat_deg, mid.lon_deg, z)
+    assert back.z == coord.z && back.x == coord.x && back.y == coord.y
+}
+
+test "property: radius boxes are ordered, centered and proportional" (seed: u64, mut random: std.Tape) {
+    let lat = random.pick(160_001).to_f64() / 1000.0 - 80.0
+    let lon = random.pick(350_001).to_f64() / 1000.0 - 175.0
+    let r = random.pick(5001).to_f64()
+    let box = bbox_of_radius(lat, lon, r)
+    assert box.min_lat <= box.max_lat && box.min_lon <= box.max_lon
+    assert box.min_lat <= lat && lat <= box.max_lat
+    assert box.min_lon <= lon && lon <= box.max_lon
+    let height_m = (box.max_lat - box.min_lat) * metres_per_deg_lat(lat)
+    let width_m = (box.max_lon - box.min_lon) * metres_per_deg_lon(lat)
+    assert approx(height_m, 2.0 * r, 1.0e-9)
+    assert approx(width_m, 2.0 * r, 1.0e-9)
+}
+
+test "readme example" {
+    let coord = tile_of(41.88, -87.63, 15)
+    assert coord.z == 15 && coord.x == 8407 && coord.y == 12178
+    let box = tile_bounds(coord)
+    assert box.min_lat < 41.88 && 41.88 < box.max_lat
+    assert box.min_lon < -87.63 && -87.63 < box.max_lon
+    let mid = tile_center(coord)
+    let back = tile_of(mid.lat_deg, mid.lon_deg, 15)
+    assert back.x == coord.x && back.y == coord.y
+    let around = bbox_of_radius(41.88, -87.63, 350.0)
+    assert around.min_lat < 41.88 && around.max_lat > 41.88
+    assert approx((around.max_lat - around.min_lat) * 111320.0, 700.0, 1.0e-9)
+    assert approx(metres_per_deg_lon(60.0), 55660.0, 1.0e-12)
+}

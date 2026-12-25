@@ -1,0 +1,204 @@
+/// Geospatial coordinate vocabulary: WGS84 lat/lon and bounding boxes, Web
+/// Mercator slippy-tile addressing (lon/lat <-> z/x/y <-> tile bounds), and
+/// flat-earth metres-per-degree / radius-to-bbox helpers. Pure and total: no
+/// service effects, no failures, no traps; out-of-domain inputs clamp or wrap
+/// as documented on each item.
+namespace geodesy
+
+/// Highest supported slippy zoom level. Inputs above it clamp to this value so
+/// tile indices always fit in `u32` (2^30 tiles per axis).
+pub const MAX_ZOOM: u32 = 30
+
+/// Web Mercator's latitude limit in degrees: `atan(sinh(pi))` rounded to eight
+/// decimals. Latitudes beyond it are clamped for tile math.
+pub const MERCATOR_MAX_LAT: f64 = 85.05112878
+
+/// Flat-earth metres per degree of latitude (constant, as in the reference
+/// `M_PER_DEG = 111320` approximation; the Earth is treated as spherical with
+/// circumference 360 * 111320 m).
+pub const METRES_PER_DEGREE: f64 = 111320.0
+
+/// Smallest cosine factor used when converting metres to longitude degrees, so
+/// longitude extents never divide by zero near the poles. Matches the 0.15
+/// floor in the reference terrain bbox window computation.
+pub const MIN_COS_LAT: f64 = 0.15
+
+// ---------------------------------------------------------------- types
+
+/// A geographic point in degrees: WGS84 latitude (`-90..=90`) and longitude.
+/// Copyable value type; no normalization is applied on construction.
+@derive(Copy)
+pub struct LatLon {
+    pub lat_deg: f64
+    pub lon_deg: f64
+}
+
+/// Builds a lat/lon point without validation or normalization.
+pub fn LatLon.new(lat_deg: f64, lon_deg: f64) -> LatLon {
+    LatLon { lat_deg: lat_deg, lon_deg: lon_deg }
+}
+
+/// A geographic axis-aligned bounding box in degrees. `min_lat`/`min_lon` are
+/// the south-west corner and `max_lat`/`max_lon` the north-east corner. It is
+/// not splittable across the antimeridian: wrap-crossing boxes stop at ±180.
+@derive(Copy)
+pub struct BBox {
+    pub min_lat: f64
+    pub min_lon: f64
+    pub max_lat: f64
+    pub max_lon: f64
+}
+
+/// Builds a bounding box from its four degree bounds without reordering.
+pub fn BBox.new(min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> BBox {
+    BBox { min_lat: min_lat, min_lon: min_lon, max_lat: max_lat, max_lon: max_lon }
+}
+
+/// A slippy-map tile address at zoom `z` (0..=30) with column `x` and row `y`
+/// counted from the north-west corner. Valid indices lie in `0..2^z`.
+@derive(Copy)
+pub struct TileCoord {
+    pub z: u32
+    pub x: u32
+    pub y: u32
+}
+
+/// Builds a tile address without validation; the tile maths clamps `z` to
+/// `0..=MAX_ZOOM` and `x`/`y` to the zoom's valid index range.
+pub fn TileCoord.new(z: u32, x: u32, y: u32) -> TileCoord {
+    TileCoord { z: z, x: x, y: y }
+}
+
+// ---------------------------------------------------------------- internal
+
+/// Clamps a zoom request into `0..=MAX_ZOOM`.
+priv fn effective_zoom(z: u32) -> u32 {
+    if z > MAX_ZOOM { MAX_ZOOM } else { z }
+}
+
+/// Number of tiles along one axis at zoom `z` (`2^z`) as f64.
+priv fn scale(z: u32) -> f64 { std.f64.exp2(z.to_f64()) }
+
+/// Wraps a longitude in degrees into `[-180, 180)`: +180 maps to -180 so the
+/// world grid has a single seam, and NaN propagates.
+priv fn wrap_lon(lon_deg: f64) -> f64 {
+    std.f64.rem_euclid(lon_deg + 180.0, 360.0) - 180.0
+}
+
+/// Converts a zoom-clamped tile row `y` back to latitude in degrees.
+priv fn tile_y_to_lat(y: f64, z: u32) -> f64 {
+    let n = scale(z)
+    geom.rad_to_deg(std.f64.atan(std.f64.sinh(std.f64.PI * (1.0 - 2.0 * y / n))))
+}
+
+/// Converts a zoom-clamped tile column `x` back to longitude in degrees.
+priv fn tile_x_to_lon(x: f64, z: u32) -> f64 {
+    x / scale(z) * 360.0 - 180.0
+}
+
+// ---------------------------------------------------------------- mercator
+
+/// Continuous Web Mercator tile X for `(lon_deg, z)`: `(lon + 180) / 360 *
+/// 2^z` with longitude first wrapped into `[-180, 180)` (so +180 behaves as
+/// -180) and zoom clamped to `0..=MAX_ZOOM`. The result lies in `[0, 2^z)`;
+/// NaN propagates. Fractional part is the position inside the tile column.
+pub fn lon_to_tile_x(lon_deg: f64, z: u32) -> f64 {
+    let n = scale(effective_zoom(z))
+    (wrap_lon(lon_deg) + 180.0) / 360.0 * n
+}
+
+/// Continuous Web Mercator tile Y for `(lat_deg, z)`: `(1 - ln(tan(phi) +
+/// sec(phi)) / pi) / 2 * 2^z`. Latitude is clamped to ±85.05112878 and the
+/// result to `[0, 2^z]`; zoom clamps to `0..=MAX_ZOOM`. Y grows southward
+/// (0 at the north edge); NaN propagates as NaN through the maths.
+pub fn lat_to_tile_y(lat_deg: f64, z: u32) -> f64 {
+    let zz = effective_zoom(z)
+    let n = scale(zz)
+    let lat = geom.clamp(lat_deg, -MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)
+    let r = geom.deg_to_rad(lat)
+    let y = (1.0 - std.f64.ln(std.f64.tan(r) + 1.0 / std.f64.cos(r)) / std.f64.PI) / 2.0 * n
+    geom.clamp(y, 0.0, n)
+}
+
+/// The tile containing `(lat_deg, lon_deg)` at zoom `z`: floors the two
+/// continuous coordinates and clamps them to `0..2^z - 1`. Latitude clamps to
+/// ±85.05112878, longitude wraps to `[-180, 180)`, zoom clamps to
+/// `0..=MAX_ZOOM`. NaN coordinates saturate to index 0.
+pub fn tile_of(lat_deg: f64, lon_deg: f64, z: u32) -> TileCoord {
+    let zz = effective_zoom(z)
+    let last = scale(zz) - 1.0
+    let fx = geom.clamp(std.f64.floor(lon_to_tile_x(lon_deg, zz)), 0.0, last)
+    let fy = geom.clamp(std.f64.floor(lat_to_tile_y(lat_deg, zz)), 0.0, last)
+    TileCoord { z: zz, x: fx.to_u32(), y: fy.to_u32() }
+}
+
+/// Geographic extent of a tile: an inverse of `lon_to_tile_x` and
+/// `lat_to_tile_y`. `min_lat`/`min_lon` are the south-west corner and
+/// `max_lat`/`max_lon` the north-east corner; longitude spans `[west, east)`
+/// and the bounds satisfy `min_lat < max_lat` and `min_lon < max_lon` for
+/// every valid coordinate. `z` clamps to `0..=MAX_ZOOM` and `x`/`y` clamp to
+/// `0..2^z - 1`.
+pub fn tile_bounds(coord: TileCoord) -> BBox {
+    let z = effective_zoom(coord.z)
+    let last = scale(z) - 1.0
+    let x = geom.clamp(coord.x.to_f64(), 0.0, last)
+    let y = geom.clamp(coord.y.to_f64(), 0.0, last)
+    BBox {
+        min_lat: tile_y_to_lat(y + 1.0, z),
+        min_lon: tile_x_to_lon(x, z),
+        max_lat: tile_y_to_lat(y, z),
+        max_lon: tile_x_to_lon(x + 1.0, z)
+    }
+}
+
+/// Web Mercator centre of a tile: the inverse at `(x + 0.5, y + 0.5)`. Lies
+/// strictly inside `tile_bounds(coord)`, and `tile_of` at this point returns
+/// the same tile. Same zoom/index clamping as `tile_bounds`.
+pub fn tile_center(coord: TileCoord) -> LatLon {
+    let z = effective_zoom(coord.z)
+    let last = scale(z) - 1.0
+    let x = geom.clamp(coord.x.to_f64(), 0.0, last)
+    let y = geom.clamp(coord.y.to_f64(), 0.0, last)
+    LatLon {
+        lat_deg: tile_y_to_lat(y + 0.5, z),
+        lon_deg: tile_x_to_lon(x + 0.5, z)
+    }
+}
+
+// ---------------------------------------------------------------- scale
+
+/// Flat-earth metres per degree of latitude: the constant 111320 (spherical
+/// approximation, matching the reference `M_PER_DEG`). `lat_deg` is accepted
+/// for symmetry with `metres_per_deg_lon`; a NaN latitude propagates as NaN.
+pub fn metres_per_deg_lat(lat_deg: f64) -> f64 {
+    if std.f64.is_nan(lat_deg) { std.f64.NAN } else { METRES_PER_DEGREE }
+}
+
+/// Flat-earth metres per degree of longitude at `lat_deg`: `111320 * cos(lat)`
+/// with the cosine floored at 0.15 so polar longitudes never collapse or
+/// diverge. Latitude clamps to `±90`; NaN propagates.
+pub fn metres_per_deg_lon(lat_deg: f64) -> f64 {
+    let lat = geom.clamp(lat_deg, -90.0, 90.0)
+    let c = std.f64.cos(geom.deg_to_rad(lat))
+    METRES_PER_DEGREE * geom.clamp(c, MIN_COS_LAT, 1.0)
+}
+
+/// Geographic bounding box covering `radius_m` metres around `(lat_deg,
+/// lon_deg)` on the flat-earth approximation: half-height `r / 111320`
+/// degrees, half-width `r / metres_per_deg_lon(lat)`. A non-positive or NaN
+/// radius collapses to a zero-area box at the point. Latitude clamps to
+/// `±90`, longitude wraps into `[-180, 180)` then clamps the box edges to
+/// `±180` (no antimeridian split); NaN latitude or longitude propagates.
+pub fn bbox_of_radius(lat_deg: f64, lon_deg: f64, radius_m: f64) -> BBox {
+    let r = if radius_m > 0.0 { radius_m } else { 0.0 }
+    let d_lat = r / metres_per_deg_lat(lat_deg)
+    let d_lon = r / metres_per_deg_lon(lat_deg)
+    let lat0 = geom.clamp(lat_deg, -90.0, 90.0)
+    let lon0 = wrap_lon(lon_deg)
+    BBox {
+        min_lat: geom.clamp(lat0 - d_lat, -90.0, 90.0),
+        min_lon: geom.clamp(lon0 - d_lon, -180.0, 180.0),
+        max_lat: geom.clamp(lat0 + d_lat, -90.0, 90.0),
+        max_lon: geom.clamp(lon0 + d_lon, -180.0, 180.0)
+    }
+}
